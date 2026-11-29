@@ -2,9 +2,12 @@ package mx.edu.uacm.is.slt.as.IDSISTEMA.services;
 
 import mx.edu.uacm.is.slt.as.IDSISTEMA.Beneficiario;
 import mx.edu.uacm.is.slt.as.IDSISTEMA.BeneficiarioRepository;
+import mx.uacm.polizas.client.SistemaDuenoClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
 import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.Collections;
 import java.util.List;
 
@@ -13,11 +16,14 @@ public class BeneficiarioService {
 
     private final BeneficiarioRepository beneficiarioRepository;
     private final PolizaService polizaService;
+    private final SistemaDuenoClient sistemaDuenoClient;
 
     public BeneficiarioService(BeneficiarioRepository beneficiarioRepository,
-                               PolizaService polizaService) {
+                               PolizaService polizaService,
+                               SistemaDuenoClient sistemaDuenoClient) {
         this.beneficiarioRepository = beneficiarioRepository;
         this.polizaService = polizaService;
+        this.sistemaDuenoClient = sistemaDuenoClient;
     }
 
     public String registrarBeneficiario(String clavePoliza, String curp, String nombres,
@@ -45,13 +51,18 @@ public class BeneficiarioService {
             String claveNormalizada = clavePoliza.trim();
             String curpNormalizada = curp.trim().toUpperCase();
 
+            // 1. Consultar primero la póliza en el Sistema Dueño
+            String consultaPoliza;
             try {
-                String consultaPoliza = polizaService.consultarPoliza(claveNormalizada);
-                if (consultaPoliza == null || consultaPoliza.startsWith("[EX-DND]")) {
-                    return "[EX-DND]: No se pudo verificar la póliza " + claveNormalizada + " con el Sistema Dueño.";
-                }
+                consultaPoliza = polizaService.consultarPoliza(claveNormalizada);
             } catch (Exception ex) {
                 return "[EX-DND]: El Sistema Dueño no responde para validar la póliza " + claveNormalizada + ".";
+            }
+
+            if (consultaPoliza == null || consultaPoliza.isBlank()
+                    || consultaPoliza.startsWith("[EX-DND]")
+                    || consultaPoliza.startsWith("[ALERTA]")) {
+                return "[ALERTA]: No se encontró o no se pudo verificar la póliza " + claveNormalizada + " en el Sistema Dueño.";
             }
 
             if (beneficiarioRepository.existsByClavePolizaAndCurpIgnoreCase(claveNormalizada, curpNormalizada)) {
@@ -68,16 +79,41 @@ public class BeneficiarioService {
                         + " %) excedería el 100 % permitido en la póliza " + claveNormalizada + ".";
             }
 
+            String nombresLimpios = nombres.trim();
+            String primerApellidoLimpio = primerApellido.trim();
+            String segundoApellidoLimpio = segundoApellido != null ? segundoApellido.trim() : "";
+            String direccionLimpia = direccion != null ? direccion.trim() : "";
+            String fechaFormateada = (fechaNacimiento != null)
+                    ? fechaNacimiento.format(DateTimeFormatter.ISO_LOCAL_DATE)
+                    : "null";
+            String porcentajeTexto = (porcentaje % 1 == 0)
+                    ? String.valueOf((int) porcentaje)
+                    : String.valueOf(porcentaje);
+
+            // 2. Registrar en el Sistema Dueño (POST /beneficiario/...)
+            String respuestaRemota = sistemaDuenoClient.registrarBeneficiario(
+                    fechaFormateada,
+                    claveNormalizada,
+                    porcentajeTexto,
+                    nombresLimpios,
+                    primerApellidoLimpio,
+                    segundoApellidoLimpio
+            );
+          
+           // System.out.println("[DEBUG SistemaDueno registrarBeneficiario]: " + respuestaRemota);
+
+            // 3. Guardar en la base local
             Beneficiario nuevoBeneficiario = new Beneficiario(
-                    claveNormalizada, curpNormalizada, nombres.trim(), primerApellido.trim(),
-                    segundoApellido != null ? segundoApellido.trim() : "",
-                    direccion != null ? direccion.trim() : "",
-                    fechaNacimiento, porcentaje
+                    claveNormalizada, curpNormalizada, nombresLimpios, primerApellidoLimpio,
+                    segundoApellidoLimpio, direccionLimpia, fechaNacimiento, porcentaje
             );
             beneficiarioRepository.save(nuevoBeneficiario);
 
-            return "[ÉXITO]: Beneficiario " + nombres.trim() + " " + primerApellido.trim()
-                    + " (" + porcentaje + " %) registrado en la póliza " + claveNormalizada + ".";
+            return "[ÉXITO]: Beneficiario " + nombresLimpios + " " + primerApellidoLimpio
+                    + " (" + porcentajeTexto + " %) registrado en la póliza " + claveNormalizada
+                    + (respuestaRemota != null && !respuestaRemota.isBlank()
+                    ? " | Sistema Dueño: " + respuestaRemota
+                    : ".");
         } catch (Exception ex) {
             return "[EX-DND]: Error al registrar el beneficiario (" + ex.getMessage() + ").";
         }
